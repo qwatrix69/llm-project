@@ -1,9 +1,100 @@
 """Цикл агента. Требования FR-7, FR-8, FR-9 и FR-10."""
 
+import json
+import re
 from collections.abc import Callable
 
-from assistant.infra.llm import LLMClient
-from assistant.infra.schemas import AgentResult
+from assistant.agent.tools import TOOL_SCHEMAS, WAREHOUSES
+from assistant.infra.erp_client import ErpNotFound, ErpRejected, ErpUnavailable
+from assistant.infra.grounding import code_type, find_codes, normalize_code
+from assistant.infra.llm import LLMClient, tool_message
+from assistant.infra.schemas import AgentResult, ToolStep
+
+
+def _part_codes(text: str) -> set[str]:
+    return {code for code in find_codes(text) if code_type(code) == "Part"}
+
+
+def _observed_parts(tool: str, result: dict) -> set[str]:
+    if tool in ("search_knowledge", "summarize_topic"):
+        facts = result.get("facts", [])
+        content = str(result.get("answer", "")) + "\n" + "\n".join(fact for fact in facts if isinstance(fact, str))
+        return _part_codes(content)
+    return _part_codes(str(result.get("part_id", "")))
+
+
+_CODE_FRAGMENT = re.compile(r"(?<!\w)[A-Za-zА-Яа-яЁё]{1,2}[- ]?\d{2,4}[A-Za-zА-Яа-яЁё]?(?!\w)")
+_QUANTITY_UNIT = re.compile(r"(?:шт\b\.?|штук(?:и|у)?\b|единиц(?:а|ы)?\b)", re.IGNORECASE)
+_ORDER_VERB = re.compile(r"(?:закаж\w*|заказ\w*|оформ\w*)\s*(?:заказ)?\s*[:,-]?\s*$", re.IGNORECASE)
+_ORDER_INTENT = re.compile(r"\b(?:закаж\w*|заказ\w*|оформ\w*)\b", re.IGNORECASE)
+_STOCK_INTENT = re.compile(r"\b(?:есть ли|остат\w*|налич\w*|на складе|проверь)\b", re.IGNORECASE)
+_NUMBER = r"(?<![\w-])(?:\d{1,3}(?:[ \u00a0\u202f]\d{3})+|\d+)(?![\w-])"
+_PRICE = re.compile(rf"({_NUMBER})\s*(?:руб(?:\.|ля|лей|ль)?|₽)(?!\w)", re.IGNORECASE)
+_STOCK = re.compile(rf"({_NUMBER})\s*(?:шт\.?|штук(?:и|у)?|единиц(?:а|ы)?)(?!\w)", re.IGNORECASE)
+_ORDER_ID = re.compile(r"(?<!\w)SO-\d+(?!\w)", re.IGNORECASE)
+_TOOL_ARGUMENTS = {
+    schema["function"]["name"]: set(schema["function"]["parameters"]["required"]) for schema in TOOL_SCHEMAS
+}
+
+
+def _asked_quantities(question: str) -> set[int]:
+    characters = list(question)
+    for match in _CODE_FRAGMENT.finditer(question):
+        if normalize_code(match.group()):
+            characters[match.start() : match.end()] = " " * len(match.group())
+    without_codes = "".join(characters)
+    quantities = set()
+    for match in re.finditer(r"(?<!\w)\d+(?!\w)", without_codes):
+        before = without_codes[max(0, match.start() - 35) : match.start()]
+        after = without_codes[match.end() :].lstrip()
+        if re.match(r"(?:руб\b|₽)", after, re.IGNORECASE):
+            continue
+        prefix = without_codes[: match.start()]
+        orders = list(_ORDER_INTENT.finditer(prefix))
+        if not orders or match.start() - orders[-1].start() > 90:
+            continue
+        stock_mentions = list(_STOCK_INTENT.finditer(prefix))
+        if stock_mentions and stock_mentions[-1].start() > orders[-1].start():
+            continue
+        if _QUANTITY_UNIT.match(after) or _ORDER_VERB.search(before):
+            value = int(match.group())
+            if value > 0:
+                quantities.add(value)
+    return quantities
+
+
+def _verified_facts(question: str, steps: list[ToolStep]) -> tuple[set[str], set[int], set[int], set[str]]:
+    codes = set(find_codes(question))
+    prices: set[int] = set()
+    stocks: set[int] = set()
+    orders: set[str] = set()
+    for step in steps:
+        result = step.result
+        if not result or step.error or result.get("refused"):
+            continue
+        codes.update(find_codes(json.dumps(result, ensure_ascii=False)))
+        if step.tool == "get_price" and type(result.get("price_rub")) is int:
+            prices.add(result["price_rub"])
+        if step.tool in ("check_stock", "create_service_order") and type(result.get("qty")) is int:
+            stocks.add(result["qty"])
+        if step.tool == "create_service_order" and isinstance(result.get("order_id"), str):
+            orders.add(result["order_id"].upper())
+    return codes, prices, stocks, orders
+
+
+def _unsupported_facts(answer: str, facts: tuple[set[str], set[int], set[int], set[str]]) -> list[str]:
+    codes, prices, stocks, orders = facts
+    unsupported = [code for code in find_codes(answer) if code not in codes]
+    for match in _PRICE.finditer(answer):
+        value = int(re.sub(r"\D", "", match.group(1)))
+        if value not in prices:
+            unsupported.append(match.group())
+    for match in _STOCK.finditer(answer):
+        value = int(re.sub(r"\D", "", match.group(1)))
+        if value not in stocks:
+            unsupported.append(match.group())
+    unsupported.extend(order for order in _ORDER_ID.findall(answer) if order.upper() not in orders)
+    return unsupported
 
 
 def run_agent(
@@ -24,5 +115,150 @@ def run_agent(
     и `pending_action`. Перед выдачей ответа коды, цены и остатки сверяются с вопросом
     и результатами инструментов.
     """
-    # TODO: цикл, проверки аргументов, повторы, подтверждение, проверка итогового ответа
-    raise NotImplementedError("Реализуйте run_agent")
+    messages = [
+        {
+            "role": "system",
+            "content": "Отвечай только по вопросу и результатам инструментов. "
+            "Не придумывай коды деталей, цены и остатки. Заказ требует подтверждения человеком.",
+        },
+        {"role": "user", "content": question},
+    ]
+    steps: list[ToolStep] = []
+    sources: set[str] = set()
+    allowed_parts = _part_codes(question)
+    observations: dict[tuple[str, str], dict] = {}
+
+    while len(steps) < max_steps:
+        response = llm.chat(messages, tools=TOOL_SCHEMAS)
+        messages.append(response.as_message())
+        if not response.tool_calls:
+            answer = response.content.strip()
+            refused_search = any(
+                step.tool in ("search_knowledge", "summarize_topic")
+                and step.result
+                and step.result.get("refused")
+                for step in steps
+            )
+            has_evidence = any(
+                step.result and not step.result.get("error") and not step.result.get("refused") for step in steps
+            )
+            erp_unavailable = any(step.error == "Данные ERP получить не удалось." for step in steps)
+            if refused_search and not has_evidence:
+                answer = "В базе знаний не найдено."
+                if erp_unavailable:
+                    answer += " Данные ERP получить не удалось."
+                return AgentResult(answer, steps, sorted(sources), refused=True)
+            if erp_unavailable and "ERP" not in answer:
+                answer = f"{answer} Данные ERP получить не удалось.".strip()
+            facts = _verified_facts(question, steps)
+            unsupported = _unsupported_facts(answer, facts)
+            if unsupported:
+                codes, prices, stocks, orders = facts
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Исправь ответ: неподтверждённые факты {unsupported}. "
+                            f"Допустимые коды: {sorted(codes)}; цены ERP: {sorted(prices)} руб.; "
+                            f"остатки ERP: {sorted(stocks)} шт.; номера заказов ERP: {sorted(orders)}. "
+                            "Используй только подтверждённые данные. Если их недостаточно, "
+                            "ответь: В базе знаний не найдено."
+                        ),
+                    }
+                )
+                correction = llm.chat(messages)
+                answer = correction.content.strip()
+                if correction.tool_calls or not answer or _unsupported_facts(answer, facts):
+                    return AgentResult("В базе знаний не найдено.", steps, sorted(sources), refused=True)
+            return AgentResult(
+                answer or "В базе знаний не найдено.",
+                steps,
+                sorted(sources),
+                refused=not bool(answer) or answer == "В базе знаний не найдено.",
+            )
+
+        for call in response.tool_calls:
+            if len(steps) >= max_steps:
+                break
+            arguments = dict(call.arguments) if isinstance(call.arguments, dict) else {}
+            error = None
+            if not isinstance(call.arguments, dict) or "_raw" in arguments:
+                error = "Аргументы инструмента не являются корректным объектом."
+            elif call.name not in tools or call.name not in _TOOL_ARGUMENTS:
+                error = "Неизвестный инструмент."
+            elif set(arguments) != _TOOL_ARGUMENTS[call.name]:
+                error = "Неверные аргументы инструмента."
+            elif call.name in ("check_stock", "get_price", "create_service_order"):
+                raw_part = arguments.get("part_id")
+                part = normalize_code(raw_part) if isinstance(raw_part, str) else None
+                if part is None or code_type(part) != "Part" or part not in allowed_parts:
+                    error = "Номер детали не подтверждён. Сначала вызовите search_knowledge."
+                else:
+                    arguments["part_id"] = part
+                    raw_model = arguments.get("model")
+                    model = normalize_code(raw_model) if isinstance(raw_model, str) else None
+                    if model and code_type(model) == "Model":
+                        arguments["model"] = model
+            if error is not None:
+                steps.append(ToolStep(call.name, arguments, error=error))
+                messages.append(tool_message(call, {"error": error}))
+                continue
+            if call.name == "create_service_order":
+                qty = arguments.get("qty")
+                raw_model = arguments.get("model")
+                model = normalize_code(raw_model) if isinstance(raw_model, str) else None
+                if type(qty) is not int or _asked_quantities(question) != {qty}:
+                    error = "Уточните, сколько штук нужно заказать."
+                elif model is None or code_type(model) != "Model" or arguments.get("warehouse") not in WAREHOUSES:
+                    error = "Неверная модель или склад заказа."
+                if error is not None:
+                    steps.append(ToolStep(call.name, arguments, error=error))
+                    messages.append(tool_message(call, {"error": error}))
+                    continue
+                arguments["model"] = model
+                if not confirm:
+                    steps.append(ToolStep(call.name, arguments, error="Ожидает подтверждения."))
+                    return AgentResult(
+                        "Нужно подтверждение заказа.",
+                        steps,
+                        sorted(sources),
+                        needs_confirmation=True,
+                        pending_action={"tool": call.name, "args": arguments},
+                    )
+            key = (call.name, json.dumps(arguments, ensure_ascii=False, sort_keys=True))
+            if key in observations:
+                result = observations[key]
+            else:
+                try:
+                    attempts = 3 if call.name in ("check_stock", "get_price", "create_service_order") else 1
+                    for attempt in range(attempts):
+                        try:
+                            result = tools[call.name](**arguments)
+                        except ErpUnavailable:
+                            if attempt + 1 == attempts:
+                                result = {"error": "Данные ERP получить не удалось."}
+                            else:
+                                continue
+                        except ErpNotFound as exc:
+                            result = {"error": f"Данных ERP нет: {exc}"}
+                        except ErpRejected as exc:
+                            result = {"error": f"ERP отклонила запрос: {exc}"}
+                        break
+                except TypeError:
+                    error = "Неверные аргументы инструмента."
+                    steps.append(ToolStep(call.name, arguments, error=error))
+                    messages.append(tool_message(call, {"error": error}))
+                    continue
+                observations[key] = result
+            steps.append(ToolStep(call.name, arguments, result, result.get("error")))
+            if not result.get("error") and not result.get("refused"):
+                allowed_parts.update(_observed_parts(call.name, result))
+            if (
+                call.name in ("search_knowledge", "summarize_topic")
+                and not result.get("refused")
+                and not result.get("error")
+            ):
+                sources.update(result.get("sources", []))
+            messages.append(tool_message(call, result))
+
+    return AgentResult("Работа прервана: достигнут лимит вызовов инструментов.", steps, sorted(sources))
