@@ -9,12 +9,13 @@ from assistant.infra.schemas import Community
 
 
 def _community_edges(community: Community, graph: nx.DiGraph) -> list[tuple[str, str, dict]]:
-    """Факты сводки, включая связь модели с линейкой на границе сообщества."""
+    """Факты сводки, включая граничные отказы и принадлежность модели линейке."""
     members = set(community.nodes)
     edges = [
         (source, target, attrs)
         for source, target, attrs in graph.edges(data=True)
         if (source in members and target in members)
+        or (attrs.get("type") in {"FAILED", "REPLACED_BY"} and source in members)
         or (attrs.get("type") == "BELONGS_TO" and (source in members or target in members))
     ]
     return sorted(edges, key=lambda edge: (edge[0], edge[1], edge[2].get("type", "")))
@@ -54,6 +55,7 @@ def summarize_community(community: Community, graph: nx.DiGraph, llm: LLMClient)
     edges = _community_edges(community, graph)
     failures_by_component: Counter[str] = Counter()
     failures_by_model: Counter[str] = Counter()
+    replacements: list[tuple[str, str]] = []
     facts = []
     for source, target, attrs in edges:
         relation_type = attrs.get("type", "")
@@ -62,6 +64,8 @@ def summarize_community(community: Community, graph: nx.DiGraph, llm: LLMClient)
         if relation_type == "FAILED":
             failures_by_model[_node_name(graph, source)] += weight
             failures_by_component[_node_name(graph, target)] += weight
+        elif relation_type == "REPLACED_BY":
+            replacements.append((source, target))
 
     lines = ["Сущности: " + ", ".join(sorted(community.nodes)), "Факты:", *facts]
     for title, counts in (("Отказы по узлам", failures_by_component), ("Отказы по моделям", failures_by_model)):
@@ -80,4 +84,29 @@ def summarize_community(community: Community, graph: nx.DiGraph, llm: LLMClient)
     words = response.content.split()
     if not words:
         words = ("Сущности: " + ", ".join(sorted(community.nodes)) if community.nodes else "Сущностей нет.").split()
-    return " ".join(words[:150])
+    verified = []
+    if failures_by_component:
+        verified.append(
+            "Отказы по узлам: "
+            + ", ".join(f"{name} — {failures_by_component[name]}" for name in sorted(failures_by_component))
+            + "."
+        )
+        verified.append(
+            "Отказы по моделям: "
+            + ", ".join(f"{name} — {failures_by_model[name]}" for name in sorted(failures_by_model))
+            + "."
+        )
+    if replacements:
+        replacement_facts = []
+        for source, target in replacements:
+            lines = {
+                _node_name(graph, line)
+                for model in graph.predecessors(source)
+                if graph[model][source].get("type") == "HAS_PART"
+                for line in graph.successors(model)
+                if graph[model][line].get("type") == "BELONGS_TO"
+            }
+            lineage = f" (линейка {', '.join(sorted(lines))})" if lines else ""
+            replacement_facts.append(f"{_node_name(graph, source)} → {_node_name(graph, target)}{lineage}")
+        verified.append("Заменённые детали: " + ", ".join(replacement_facts) + ".")
+    return " ".join((" ".join(verified).split() + words)[:150])

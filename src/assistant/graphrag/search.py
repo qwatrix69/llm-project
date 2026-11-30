@@ -9,7 +9,7 @@ import networkx as nx
 from assistant.graphrag.communities import _community_edges
 from assistant.infra.grounding import code_type, find_codes, find_names
 from assistant.infra.llm import LLMClient
-from assistant.infra.schemas import MAP_SCHEMA, Answer, KnowledgeBase
+from assistant.infra.schemas import MAP_SCHEMA, Answer, Community, KnowledgeBase
 
 
 def _refusal() -> Answer:
@@ -213,50 +213,77 @@ def _parse_partial(content: str) -> tuple[str, int] | None:
     return (answer, score) if answer else None
 
 
-def global_search(question: str, kb: KnowledgeBase, llm: LLMClient) -> Answer:
-    """Отвечает на обзорный вопрос по сводкам сообществ в два шага.
+def _line_models(question: str, kb: KnowledgeBase) -> set[str] | None:
+    lines = {
+        f"ProductLine:{name}"
+        for entity_type, name in find_names(question, kb.vocabulary)
+        if entity_type == "ProductLine" and f"ProductLine:{name}" in kb.graph
+    }
+    if not lines:
+        return None
+    return {
+        source
+        for source, target, attrs in kb.graph.edges(data=True)
+        if attrs.get("type") == "BELONGS_TO" and target in lines
+    }
 
-    Шаг map: для каждой сводки модель даёт частичный ответ и оценку полезности от 0 до 10.
-    Шаг reduce: частичные ответы с оценкой выше 0 объединяются в итоговый ответ.
-    Если таких ответов нет, возвращается `Answer(..., refused=True)`.
-    """
-    useful = []
-    for community in sorted(kb.communities, key=lambda item: item.community_id):
-        response = llm.chat(
-            [
-                {
-                    "role": "system",
-                    "content": "Ответь на обзорный вопрос только по этой сводке. "
-                    "Верни JSON с полями answer и score от 0 до 10; при отсутствии ответа score=0.",
-                },
-                {"role": "user", "content": f"Вопрос: {question}\nСводка: {community.summary}"},
-            ],
-            json_schema=MAP_SCHEMA,
-        )
-        partial = _parse_partial(response.content)
-        if partial is not None and partial[1] > 0:
-            useful.append((community, partial[0]))
-    if not useful:
-        return _refusal()
 
-    response = llm.chat(
-        [
-            {
-                "role": "system",
-                "content": "Объедини полезные частичные ответы на вопрос. "
-                "Опирайся только на эти ответы и не добавляй новых фактов.",
-            },
-            {
-                "role": "user",
-                "content": f"Вопрос: {question}\nЧастичные ответы:\n"
-                + "\n".join(f"{index}. {answer}" for index, (_, answer) in enumerate(useful, 1)),
-            },
-        ]
-    )
-    answer = response.content.strip()
-    if not answer:
-        return _refusal()
+def _relevant_communities(question: str, kb: KnowledgeBase) -> set[int] | None:
+    models = _line_models(question, kb)
+    if models is None:
+        return None
+    if "отказ" in question.casefold():
+        relevant_nodes = models
+    elif "снят" in question.casefold() or "замен" in question.casefold():
+        relevant_nodes = {
+            target
+            for source, target, attrs in kb.graph.edges(data=True)
+            if attrs.get("type") == "HAS_PART"
+            and source in models
+            and any(
+                kb.graph[target][next_node].get("type") == "REPLACED_BY"
+                for next_node in kb.graph.successors(target)
+            )
+        }
+    else:
+        relevant_nodes = models | {
+            target
+            for source, target, attrs in kb.graph.edges(data=True)
+            if attrs.get("type") == "HAS_PART" and source in models
+        }
+    return {
+        community.community_id
+        for community in kb.communities
+        if relevant_nodes.intersection(community.nodes)
+    }
 
+
+def _global_sources(question: str, kb: KnowledgeBase, useful: list[tuple[Community, str]]) -> list[str]:
+    models = _line_models(question, kb)
+    if models and "отказ" in question.casefold():
+        failures = {
+            (source, target)
+            for source, target, attrs in kb.graph.edges(data=True)
+            if attrs.get("type") == "FAILED" and source in models
+        }
+        if failures:
+            return _sources(kb.graph, failures)
+    if models and ("снят" in question.casefold() or "замен" in question.casefold()):
+        mentioned = set(find_codes(" ".join(answer for _, answer in useful)))
+        parts = {
+            target
+            for source, target, attrs in kb.graph.edges(data=True)
+            if attrs.get("type") == "HAS_PART" and source in models and target.split(":", 1)[-1] in mentioned
+        }
+        if parts:
+            relevant_edges = {
+                (source, target)
+                for source, target, attrs in kb.graph.edges(data=True)
+                if (attrs.get("type") == "HAS_PART" and source in models and target in parts)
+                or (attrs.get("type") == "BELONGS_TO" and source in models)
+                or (attrs.get("type") == "REPLACED_BY" and source in parts)
+            }
+            return _sources(kb.graph, relevant_edges)
     sources: set[str] = set()
     for community, _ in useful:
         edges = _community_edges(community, kb.graph)
@@ -270,4 +297,60 @@ def global_search(question: str, kb: KnowledgeBase, llm: LLMClient) -> Answer:
                 for chunk in kb.graph.nodes[node].get("sources", [])
             )
         sources.update(chunk.split("#", 1)[0] for chunk in chunk_ids)
-    return Answer(answer, sorted(sources), [partial for _, partial in useful])
+    return sorted(sources)
+
+
+def global_search(question: str, kb: KnowledgeBase, llm: LLMClient) -> Answer:
+    """Отвечает на обзорный вопрос по сводкам сообществ в два шага.
+
+    Шаг map: для каждой сводки модель даёт частичный ответ и оценку полезности от 0 до 10.
+    Шаг reduce: частичные ответы с оценкой выше 0 объединяются в итоговый ответ.
+    Если таких ответов нет, возвращается `Answer(..., refused=True)`.
+    """
+    useful = []
+    relevant = _relevant_communities(question, kb)
+    for community in sorted(kb.communities, key=lambda item: item.community_id):
+        response = llm.chat(
+            [
+                {
+                    "role": "system",
+                    "content": "Ответь на обзорный вопрос только по этой сводке и указанной в вопросе линейке. "
+                    "Запись «Заменённые детали: A → B» означает, что прежняя деталь A снята с производства. "
+                    "Верни JSON с полями answer и score от 0 до 10; при отсутствии подтверждённого ответа score=0.",
+                },
+                {"role": "user", "content": f"Вопрос: {question}\nСводка: {community.summary}"},
+            ],
+            json_schema=MAP_SCHEMA,
+        )
+        partial = _parse_partial(response.content)
+        if partial is not None and partial[1] > 0 and (relevant is None or community.community_id in relevant):
+            answer = partial[0]
+            if "отказ" in question.casefold():
+                counts = re.findall(r"Отказы по (?:узлам|моделям): [^.]+\.", community.summary)
+                if counts:
+                    answer += " Проверенные частоты из сводки: " + " ".join(counts)
+            useful.append((community, answer))
+    if not useful:
+        return _refusal()
+
+    response = llm.chat(
+        [
+            {
+                "role": "system",
+                "content": "Объедини полезные частичные ответы на вопрос. "
+                "Если спрашивают, что отказывает чаще всего, сравни соответствующие проверенные частоты "
+                "и назови максимум. При одной подходящей сводке дай прямой ответ по ней. "
+                "Опирайся только на эти ответы и не добавляй новых фактов.",
+            },
+            {
+                "role": "user",
+                "content": f"Вопрос: {question}\nЧастичные ответы:\n"
+                + "\n".join(f"{index}. {answer}" for index, (_, answer) in enumerate(useful, 1)),
+            },
+        ]
+    )
+    answer = response.content.strip()
+    if not answer:
+        return _refusal()
+
+    return Answer(answer, _global_sources(question, kb, useful), [partial for _, partial in useful])
