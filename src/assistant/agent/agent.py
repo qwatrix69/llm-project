@@ -51,6 +51,7 @@ _CODE_FRAGMENT = re.compile(r"(?<!\w)[A-Za-zА-Яа-яЁё]{1,2}[- ]?\d{2,4}[A-Z
 _QUANTITY_UNIT = re.compile(r"(?:шт\b\.?|штук(?:и|у)?\b|единиц(?:а|ы)?\b)", re.IGNORECASE)
 _ORDER_VERB = re.compile(r"(?:закаж\w*|заказ\w*|оформ\w*)\s*(?:заказ)?\s*[:,-]?\s*$", re.IGNORECASE)
 _ORDER_INTENT = re.compile(r"\b(?:закаж\w*|заказ\w*|оформ\w*)\b", re.IGNORECASE)
+_ORDER_ACTION = re.compile(r"^\s*(?:оформ\w*|созда\w*\s+заказ|закаж\w*)\b", re.IGNORECASE)
 _STOCK_INTENT = re.compile(r"\b(?:есть ли|остат\w*|налич\w*|на складе|проверь)\b", re.IGNORECASE)
 _NUMBER = r"(?<![\w-])(?:\d{1,3}(?:[ \u00a0\u202f]\d{3})+|\d+)(?![\w-])"
 _PRICE = re.compile(rf"({_NUMBER})\s*(?:руб(?:\.|ля|лей|ль)?|₽)(?!\w)", re.IGNORECASE)
@@ -192,6 +193,32 @@ def _unsupported_facts(answer: str, facts: tuple[set[str], set[int], set[int], s
     return unsupported
 
 
+def _limit_answer(question: str, steps: list[ToolStep]) -> str:
+    """Сообщает о прерывании вместе с уже полученными результатами инструментов."""
+    observations: list[str] = []
+    verified = _verified_facts(question, steps)
+    for step in steps:
+        if step.error:
+            if step.error == "Данные ERP получить не удалось.":
+                observations.append(step.error)
+            continue
+        result = step.result
+        if not result or result.get("refused"):
+            continue
+        if step.tool in {"search_knowledge", "summarize_topic"}:
+            answer = result.get("answer")
+            if isinstance(answer, str) and answer.strip() and not _unsupported_facts(answer, verified):
+                observations.append(answer.strip())
+        elif step.tool == "check_stock" and type(result.get("qty")) is int:
+            observations.append(
+                f"Остаток {step.args['part_id']} на складе {step.args['warehouse']}: {result['qty']} шт."
+            )
+        elif step.tool == "get_price" and type(result.get("price_rub")) is int:
+            observations.append(f"Цена {step.args['part_id']}: {result['price_rub']} руб.")
+    interruption = "Работа прервана: достигнут лимит вызовов инструментов."
+    return interruption + (" Удалось узнать: " + " ".join(dict.fromkeys(observations)) if observations else "")
+
+
 def run_agent(
     question: str,
     llm: LLMClient,
@@ -268,6 +295,14 @@ def run_agent(
                         needs_confirmation=True,
                         pending_action=pending,
                     )
+            if not steps:
+                if _ORDER_ACTION.search(question):
+                    if len(_asked_quantities(question)) != 1:
+                        return AgentResult("Уточните, сколько штук нужно заказать.")
+                    models = {code for code in find_codes(question) if code_type(code) == "Model"}
+                    if len(models) != 1 or len(_mentioned_warehouses(question)) != 1:
+                        return AgentResult("Уточните модель и склад заказа.")
+                return AgentResult("В базе знаний не найдено.", refused=True)
             if erp_unavailable and "ERP" not in answer:
                 answer = f"{answer} Данные ERP получить не удалось.".strip()
             facts = _verified_facts(question, steps)
@@ -403,4 +438,4 @@ def run_agent(
     created_order = _successful_order(steps)
     if created_order is not None:
         return AgentResult(_successful_order_answer(created_order), steps, sorted(sources))
-    return AgentResult("Работа прервана: достигнут лимит вызовов инструментов.", steps, sorted(sources))
+    return AgentResult(_limit_answer(question, steps), steps, sorted(sources))
