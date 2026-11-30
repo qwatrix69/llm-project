@@ -23,6 +23,30 @@ def _observed_parts(tool: str, result: dict) -> set[str]:
     return _part_codes(str(result.get("part_id", "")))
 
 
+def _observed_replacements(result: dict) -> dict[str, set[str]]:
+    replacements: dict[str, set[str]] = {}
+    for fact in result.get("facts", []):
+        if not isinstance(fact, str) or "-REPLACED_BY->" not in fact:
+            continue
+        left, right = fact.split("-REPLACED_BY->", 1)
+        sources, targets = sorted(_part_codes(left)), sorted(_part_codes(right))
+        if len(sources) == len(targets) == 1:
+            replacements.setdefault(sources[0], set()).add(targets[0])
+    return replacements
+
+
+def _latest_part(part: str, replacements: dict[str, set[str]]) -> tuple[str | None, bool]:
+    current = part
+    seen: set[str] = set()
+    while current in replacements:
+        targets = replacements[current]
+        if current in seen or len(targets) != 1:
+            return None, True
+        seen.add(current)
+        current = next(iter(targets))
+    return current, bool(seen)
+
+
 _CODE_FRAGMENT = re.compile(r"(?<!\w)[A-Za-zА-Яа-яЁё]{1,2}[- ]?\d{2,4}[A-Za-zА-Яа-яЁё]?(?!\w)")
 _QUANTITY_UNIT = re.compile(r"(?:шт\b\.?|штук(?:и|у)?\b|единиц(?:а|ы)?\b)", re.IGNORECASE)
 _ORDER_VERB = re.compile(r"(?:закаж\w*|заказ\w*|оформ\w*)\s*(?:заказ)?\s*[:,-]?\s*$", re.IGNORECASE)
@@ -61,6 +85,40 @@ def _asked_quantities(question: str) -> set[int]:
             if value > 0:
                 quantities.add(value)
     return quantities
+
+
+def _pending_order(
+    question: str, allowed_parts: set[str], replacements: dict[str, set[str]]
+) -> dict | None:
+    quantities = _asked_quantities(question)
+    models = {code for code in find_codes(question) if code_type(code) == "Model"}
+    warehouses = {name for name in WAREHOUSES if name.casefold()[:4] in question.casefold()}
+    if len(quantities) != 1 or len(models) != 1 or len(warehouses) != 1 or not allowed_parts:
+        return None
+    current_parts = set()
+    for part in allowed_parts:
+        latest, ambiguous = _latest_part(part, replacements)
+        if ambiguous or latest is None:
+            return None
+        current_parts.add(latest)
+    if len(current_parts) != 1:
+        return None
+    return {
+        "tool": "create_service_order",
+        "args": {
+            "part_id": next(iter(current_parts)),
+            "warehouse": next(iter(warehouses)),
+            "qty": next(iter(quantities)),
+            "model": next(iter(models)),
+        },
+    }
+
+
+def _pending_answer(arguments: dict) -> str:
+    return (
+        f"Нужно подтверждение заказа детали {arguments['part_id']}: "
+        f"{arguments['qty']} шт., склад {arguments['warehouse']}, модель {arguments['model']}."
+    )
 
 
 def _verified_facts(question: str, steps: list[ToolStep]) -> tuple[set[str], set[int], set[int], set[str]]:
@@ -119,6 +177,11 @@ def run_agent(
         {
             "role": "system",
             "content": "Отвечай только по вопросу и результатам инструментов. "
+            "Если деталь не названа в вопросе, сначала вызови search_knowledge. "
+            "Для нового заказа пройди по наблюдённой цепочке REPLACED_BY до последней детали "
+            "и только затем проверяй её остаток и цену. Если пользователь просит оформить заказ, "
+            "обязательно вызови create_service_order с указанными им количеством, складом и моделью "
+            "до финального ответа. Без результата инструмента нельзя утверждать, что заказ создан. "
             "Не придумывай коды деталей, цены и остатки. Заказ требует подтверждения человеком.",
         },
         {"role": "user", "content": question},
@@ -126,6 +189,7 @@ def run_agent(
     steps: list[ToolStep] = []
     sources: set[str] = set()
     allowed_parts = _part_codes(question)
+    replacements: dict[str, set[str]] = {}
     observations: dict[tuple[str, str], dict] = {}
 
     while len(steps) < max_steps:
@@ -143,11 +207,27 @@ def run_agent(
                 step.result and not step.result.get("error") and not step.result.get("refused") for step in steps
             )
             erp_unavailable = any(step.error == "Данные ERP получить не удалось." for step in steps)
+            erp_not_found = any(step.error and step.error.startswith("Данных ERP нет:") for step in steps)
             if refused_search and not has_evidence:
                 answer = "В базе знаний не найдено."
                 if erp_unavailable:
                     answer += " Данные ERP получить не удалось."
                 return AgentResult(answer, steps, sorted(sources), refused=True)
+            if erp_not_found and not has_evidence:
+                return AgentResult("В базе знаний не найдено. Данных ERP нет.", steps, sorted(sources), refused=True)
+            if not confirm and _ORDER_INTENT.search(question) and not any(
+                step.tool == "create_service_order" for step in steps
+            ):
+                pending = _pending_order(question, allowed_parts, replacements)
+                if pending:
+                    steps.append(ToolStep("create_service_order", pending["args"], error="Ожидает подтверждения."))
+                    return AgentResult(
+                        _pending_answer(pending["args"]),
+                        steps,
+                        sorted(sources),
+                        needs_confirmation=True,
+                        pending_action=pending,
+                    )
             if erp_unavailable and "ERP" not in answer:
                 answer = f"{answer} Данные ERP получить не удалось.".strip()
             facts = _verified_facts(question, steps)
@@ -195,6 +275,14 @@ def run_agent(
                     error = "Номер детали не подтверждён. Сначала вызовите search_knowledge."
                 else:
                     arguments["part_id"] = part
+                    if _ORDER_INTENT.search(question):
+                        latest, replaced = _latest_part(part, replacements)
+                        if replaced:
+                            error = (
+                                f"Деталь {part} заменена на {latest}; используйте актуальную деталь."
+                                if latest
+                                else f"Для детали {part} замена не определена однозначно."
+                            )
                     raw_model = arguments.get("model")
                     model = normalize_code(raw_model) if isinstance(raw_model, str) else None
                     if model and code_type(model) == "Model":
@@ -219,7 +307,7 @@ def run_agent(
                 if not confirm:
                     steps.append(ToolStep(call.name, arguments, error="Ожидает подтверждения."))
                     return AgentResult(
-                        "Нужно подтверждение заказа.",
+                        _pending_answer(arguments),
                         steps,
                         sorted(sources),
                         needs_confirmation=True,
@@ -253,6 +341,9 @@ def run_agent(
             steps.append(ToolStep(call.name, arguments, result, result.get("error")))
             if not result.get("error") and not result.get("refused"):
                 allowed_parts.update(_observed_parts(call.name, result))
+                if call.name == "search_knowledge":
+                    for old, successors in _observed_replacements(result).items():
+                        replacements.setdefault(old, set()).update(successors)
             if (
                 call.name in ("search_knowledge", "summarize_topic")
                 and not result.get("refused")
