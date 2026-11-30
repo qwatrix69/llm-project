@@ -55,10 +55,29 @@ _STOCK_INTENT = re.compile(r"\b(?:есть ли|остат\w*|налич\w*|на
 _NUMBER = r"(?<![\w-])(?:\d{1,3}(?:[ \u00a0\u202f]\d{3})+|\d+)(?![\w-])"
 _PRICE = re.compile(rf"({_NUMBER})\s*(?:руб(?:\.|ля|лей|ль)?|₽)(?!\w)", re.IGNORECASE)
 _STOCK = re.compile(rf"({_NUMBER})\s*(?:шт\.?|штук(?:и|у)?|единиц(?:а|ы)?)(?!\w)", re.IGNORECASE)
+_PRICE_LABEL = re.compile(rf"\b(?:цена|стоимость|стоит)(?:\s*[:=–-]\s*|\s+)({_NUMBER})", re.IGNORECASE)
+_STOCK_LABEL = re.compile(rf"\b(?:остаток|наличие|в наличии|осталось)(?:\s*[:=–-]\s*|\s+)({_NUMBER})", re.IGNORECASE)
 _ORDER_ID = re.compile(r"(?<!\w)SO-\d+(?!\w)", re.IGNORECASE)
+_ORDER_CREATED = re.compile(
+    r"\b(?:заказ(?:\s+SO-\d+)?\s+(?:успешно\s+)?(?:создан|оформлен|размещ[её]н)|"
+    r"(?:создан|оформлен|размещ[её]н)\s+заказ|"
+    r"(?:создал[аи]?|оформил[аи]?)\s+заказ|"
+    r"order(?:\s+SO-\d+)?\s+(?:was\s+)?created)\b",
+    re.IGNORECASE,
+)
+_WAREHOUSE_NAMES = {
+    "Москва": re.compile(r"\bмоскв(?:а|е|у|ы|ой|ою)\b", re.IGNORECASE),
+    "Санкт-Петербург": re.compile(r"\bсанкт[-\s]+петербург(?:е|а|у|ом)?\b", re.IGNORECASE),
+    "Казань": re.compile(r"\bказан(?:ь|и|ью)\b", re.IGNORECASE),
+    "Новосибирск": re.compile(r"\bновосибирск(?:е|а|у|ом)?\b", re.IGNORECASE),
+}
 _TOOL_ARGUMENTS = {
     schema["function"]["name"]: set(schema["function"]["parameters"]["required"]) for schema in TOOL_SCHEMAS
 }
+
+
+def _mentioned_warehouses(question: str) -> set[str]:
+    return {name for name, pattern in _WAREHOUSE_NAMES.items() if name in WAREHOUSES and pattern.search(question)}
 
 
 def _asked_quantities(question: str) -> set[int]:
@@ -92,7 +111,7 @@ def _pending_order(
 ) -> dict | None:
     quantities = _asked_quantities(question)
     models = {code for code in find_codes(question) if code_type(code) == "Model"}
-    warehouses = {name for name in WAREHOUSES if name.casefold()[:4] in question.casefold()}
+    warehouses = _mentioned_warehouses(question)
     if len(quantities) != 1 or len(models) != 1 or len(warehouses) != 1 or not allowed_parts:
         return None
     current_parts = set()
@@ -140,18 +159,36 @@ def _verified_facts(question: str, steps: list[ToolStep]) -> tuple[set[str], set
     return codes, prices, stocks, orders
 
 
+def _successful_order(steps: list[ToolStep]) -> ToolStep | None:
+    for step in steps:
+        if step.tool != "create_service_order" or not step.result or step.error:
+            continue
+        order_id = step.result.get("order_id")
+        if isinstance(order_id, str) and _ORDER_ID.fullmatch(order_id):
+            return step
+    return None
+
+
+def _successful_order_answer(step: ToolStep) -> str:
+    order_id = step.result["order_id"]
+    arguments = step.args
+    return (
+        f"Заказ {order_id} создан: деталь {arguments['part_id']}, {arguments['qty']} шт., "
+        f"модель {arguments['model']}, склад {arguments['warehouse']}."
+    )
+
+
 def _unsupported_facts(answer: str, facts: tuple[set[str], set[int], set[int], set[str]]) -> list[str]:
     codes, prices, stocks, orders = facts
     unsupported = [code for code in find_codes(answer) if code not in codes]
-    for match in _PRICE.finditer(answer):
-        value = int(re.sub(r"\D", "", match.group(1)))
-        if value not in prices:
-            unsupported.append(match.group())
-    for match in _STOCK.finditer(answer):
-        value = int(re.sub(r"\D", "", match.group(1)))
-        if value not in stocks:
-            unsupported.append(match.group())
+    for pattern, observed in ((_PRICE, prices), (_PRICE_LABEL, prices), (_STOCK, stocks), (_STOCK_LABEL, stocks)):
+        for match in pattern.finditer(answer):
+            value = int(re.sub(r"\D", "", match.group(1)))
+            if value not in observed:
+                unsupported.append(match.group())
     unsupported.extend(order for order in _ORDER_ID.findall(answer) if order.upper() not in orders)
+    if not orders and _ORDER_CREATED.search(answer):
+        unsupported.append("утверждение о создании заказа")
     return unsupported
 
 
@@ -197,6 +234,9 @@ def run_agent(
         messages.append(response.as_message())
         if not response.tool_calls:
             answer = response.content.strip()
+            created_order = _successful_order(steps)
+            if created_order is not None:
+                return AgentResult(_successful_order_answer(created_order), steps, sorted(sources))
             refused_search = any(
                 step.tool in ("search_knowledge", "summarize_topic")
                 and step.result
@@ -295,10 +335,18 @@ def run_agent(
                 qty = arguments.get("qty")
                 raw_model = arguments.get("model")
                 model = normalize_code(raw_model) if isinstance(raw_model, str) else None
+                asked_models = {code for code in find_codes(question) if code_type(code) == "Model"}
+                asked_warehouses = _mentioned_warehouses(question)
                 if type(qty) is not int or _asked_quantities(question) != {qty}:
                     error = "Уточните, сколько штук нужно заказать."
                 elif model is None or code_type(model) != "Model" or arguments.get("warehouse") not in WAREHOUSES:
                     error = "Неверная модель или склад заказа."
+                elif asked_models != {model} or asked_warehouses != {arguments["warehouse"]}:
+                    error = "Уточните модель и склад заказа: они должны совпадать с вопросом."
+                elif any(
+                    step.tool == "create_service_order" and step.result and not step.error for step in steps
+                ):
+                    error = "Заказ уже создан; повторное создание не разрешено."
                 if error is not None:
                     steps.append(ToolStep(call.name, arguments, error=error))
                     messages.append(tool_message(call, {"error": error}))
@@ -352,4 +400,7 @@ def run_agent(
                 sources.update(result.get("sources", []))
             messages.append(tool_message(call, result))
 
+    created_order = _successful_order(steps)
+    if created_order is not None:
+        return AgentResult(_successful_order_answer(created_order), steps, sorted(sources))
     return AgentResult("Работа прервана: достигнут лимит вызовов инструментов.", steps, sorted(sources))
